@@ -1,7 +1,38 @@
-# Ignore general data files and secrets
-*.csv
-*.zip
+# Environments & Secrets
 .env
+.env.*
+!.env.example
+.venv/
+venv/
+env/
+
+# Python & Testing Artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
+
+# Jupyter / Fabric Local Exports
+.ipynb_checkpoints/
+
+# Raw & Staged Data Files (Keep out of Git)
+*.csv
+*.csv.gz
+*.zip
+*.parquet
+data/
+landing/
 
 # Exception for the versioned mock API dataset
 !api/data/paysim_api_v1.csv.gz
+
+# OS & Editor Clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
