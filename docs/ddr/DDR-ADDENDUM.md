@@ -63,3 +63,62 @@
 * [ ] Is the container image registry accessible without undocumented credentials?
 * [ ] Do the environment variable names match what the application binary expects on startup?
 * [ ] Ready for Setup to tag `addendum-v1.0`?
+
+
+## 6. Fabric Setup
+
+### Workspace & Items
+```yaml
+workspace: de-path-workspace-jjackson
+environment: env-gx-core
+- great-expectations=1.25.0
+lakehouse: lakehouse_main
+notebook:
+- nb_git_sync_test
+- nb_gx_validation_test
+```
+
+## 7. Verify `setup/prepare_sources.py`
+
+Run & Verify determinism / idempotency
+```bash
+# Run 1
+python setup/prepare_sources.py core \
+  --src ~/dev/projects/data-engineering/api/data/paysim.csv \
+  --out ~/dev/projects/data-engineering/api/data/landing/core_banking
+
+# Run 2 (overwrites output; verify identical SHA-256)
+python setup/prepare_sources.py core \
+  --src ~/dev/projects/data-engineering/api/data/paysim.csv \
+  --out ~/dev/projects/data-engineering/api/data/landing/core_banking
+```
+
+**sha256 source:**
+16910f90577b0d981bf8ff289714510bb89bc71bff7d3f220f024e287e4eea6b
+
+**sha256 output:**
+ab488574bed74b4db1443d1d66868e5380f9d11077073af187c57272717cc3b4
+
+## 8. HMDA Slice
+**Pick a year >= 2018 and 3-5 states that combine for >= 100,000 rows.**
+
+Year: 2018
+States:
+- Rhode Island (RI)
+- North Dakota (ND)
+- South Dakota (SD)
+
+Download one CSV for each state:
+```bash
+for st in RI ND SD; do
+  curl -L -o ~/dev/projects/de-data/raw/hmda_2023_${st}.csv \
+    "https://ffiec.cfpb.gov/v2/data-browser-api/view/csv?states=${st}&years=2023&loan_types=1,2,3,4"
+done
+```
+
+**URLs:**  
+ND (North Dakota): [https://ffiec.cfpb.gov/v2/data-browser-api/view/csv?states=ND&years=2023&loan_types=1,2,3,4](https://ffiec.cfpb.gov/v2/data-browser-api/view/csv?states=ND&years=2023&loan_types=1,2,3,4)
+
+RI (Rhode Island): [https://ffiec.cfpb.gov/v2/data-browser-api/view/csv?states=RI&years=2023&loan_types=1,2,3,4](https://ffiec.cfpb.gov/v2/data-browser-api/view/csv?states=RI&years=2023&loan_types=1,2,3,4)
+
+SD (South Dakota): [https://ffiec.cfpb.gov/v2/data-browser-api/view/csv?states=SD&years=2023&loan_types=1,2,3,4](https://ffiec.cfpb.gov/v2/data-browser-api/view/csv?states=SD&years=2023&loan_types=1,2,3,4)
