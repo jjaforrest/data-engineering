@@ -59,7 +59,7 @@
 - **Workspace Name:** `de-path-workspace-jjackson`
 - **Lakehouse Name:** `lakehouse_main`
 - **Freshness Threshold:** `24 hours` (default baseline per `DDR-G0`)
-- **Git Integration Route:** Fabric Workspace (`Git folder: /notebooks`) -> Azure DevOps (`gate/g0-setup`) -> Azure Pipeline mirror (`azure-pipelines.yml`) -> GitHub (`jjaforrest/<repo>`, branch `gate/g0-setup`)
+- **Git Integration Route:** Fabric Workspace (`Git folder: /notebooks`) -> Azure DevOps (`gate/g0-setup`) -> Azure Pipeline mirror (`azure-pipelines.yml`) -> GitHub (`jjaforrest/data-engineering`, branch `gate/g0-setup`)
 - **Fabric Environment Item:** `env-gx-core` (`notebooks/env-gx-core.Environment`)
 - **Pinned Tool Versions (`S0-04` / `requirements.txt`):**
   - `great-expectations==1.25.0` (GX Core)
@@ -81,3 +81,43 @@
   python setup/prepare_sources.py core \
     --src ~/dev/projects/data-engineering/api/data/paysim.csv \
     --out ~/dev/projects/data-engineering/api/data/landing/core_banking
+    ```
+
+## 7. Extra Fields, Extensions (`EXT-nn`) & Baseline Change Requests
+
+### 7.1 Extra Fields Added Beyond Baseline Schema
+- `bronze_core_banking` / `bronze_hmda` / `bronze_api_transactions`:
+  - `batch_id` (`STRING`): Unique identifier linking every raw record to `ops_batches`.
+  - `source_file` (`STRING`): Exact landing filename or API endpoint path.
+  - `ingested_at` (`TIMESTAMP`): UTC commit timestamp of the ingestion batch.
+- *(List any additional columns added during Azure/API build in SA-06..SA-14, or state `None` if strictly baseline).*
+
+### 7.2 Extensions (`EXT-nn`)
+- `EXT-01` — **Azure DevOps to GitHub Git Mirroring Pipeline (`S0-03`):** Because direct GitHub integration is disabled at the corporate Fabric tenant level, Fabric syncs to Azure Repos (`gate/g0-setup`), and an Azure Pipeline automatically mirrors all commits to GitHub.
+- *(Add `EXT-02`, etc. if you built any optional extensions, or state `No additional EXT-nn extensions beyond EXT-01`.)*
+
+### 7.3 Baseline Change Requests
+- `None` — All baseline DDR-00 through DDR-G5 requirements are implemented without deviation. *(Or document any approved deviation here).*
+
+---
+
+## 8. Assumptions & Open Questions
+### Assumptions
+1. **Immutable Raw Inputs:** Raw HMDA state CSVs and the raw PaySim CSV remain frozen outside Git and are never re-downloaded, preserving deterministic row numbering (`hmda_row_num`, `core_row_num`) and SHA-256 hashes.
+2. **Cold-Start Latency:** The Azure-hosted Mock API may scale to zero when idle; Fabric ingestion clients must enforce a first-request timeout of $\ge 60\text{ s}$ (verified at `90 s` in `nb_g0_api_smoke_test`).
+3. **No `VACUUM` During Path:** Delta `VACUUM` is intentionally omitted on all project tables so historical table versions remain intact for time-travel verification (`G1-AC04`).
+
+### Open Questions
+
+---
+
+## 9. The 8 Project KPIs in One Line Each (`DDR-G3`)
+
+1. **KPI-01 (Origination rate):** The percentage of decided mortgage applications (`action_taken` 1, 2, or 3) that resulted in an originated loan.
+2. **KPI-02 (Denial rate):** The percentage of decided mortgage applications (excluding preapprovals) that were denied, broken down by loan type.
+3. **KPI-03 (Median originated loan amount):** The typical (median, with mean as secondary) dollar size of originated loans by year and state, calculated from un-trimmed $10k band midpoints.
+4. **KPI-04 (Daily core volume):** The total daily transaction count and dollar sum (including zero-dollar rows) moving through the core banking channel by transaction type.
+5. **KPI-05 (Fraud rate):** The share of core banking transactions—both by transaction count and total dollar value—that represent confirmed fraud.
+6. **KPI-06 (Flag detection rate):** Recall (`fraud_and_flagged_count` ÷ `fraud_count`) and precision (`fraud_and_flagged_count` ÷ `flagged_count`) measuring how effectively the existing system flag catches actual fraud in core banking.
+7. **KPI-07 (Unified daily volume):** The deduplicated daily transaction count and dollar sum across both core banking and API channels so overlapping transactions are counted only once.
+8. **KPI-08 (Balance exception rate):** The percentage of balance-evaluated unified transactions whose originator balances do not reconcile, reported alongside the count of unevaluated transactions.
