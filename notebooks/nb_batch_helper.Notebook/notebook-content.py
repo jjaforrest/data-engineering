@@ -26,121 +26,72 @@
 
 # CELL ********************
 
-# BatchRun Context Manager
+# Cell 1 - create Schema and Ops Batch Table
 
-def _utc_now() -> datetime:
-    """Return naive UTC datetime compatible with Spark TimestampType."""
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import urllib.request
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+from pyspark.sql import Row
+from pyspark.sql.types import LongType, StringType, StructField, StructType, TimestampType
+
+DEFAULT_BATCH_LOG_TABLE = "ops_batch_log"
+
+VALID_BATCH_STATUSES = frozenset({
+    "SUCCEEDED",
+    "FAILED",
+    "SKIPPED_UNCHANGED",
+})
+
+# Exact DDR-G1 column order and types
+OPS_BATCH_LOG_SCHEMA = StructType([
+    StructField("_batch_id", StringType(), nullable=False),
+    StructField("_source_system", StringType(), nullable=False),
+    StructField("started_at", TimestampType(), nullable=False),
+    StructField("finished_at", TimestampType(), nullable=False),
+    StructField("status", StringType(), nullable=False),
+    StructField("rows_landed", LongType(), nullable=False),
+    StructField("source_fingerprint", StringType(), nullable=True),
+    StructField("resumed_from", StringType(), nullable=True),
+    StructField("error_message", StringType(), nullable=True),
+])
 
 
-def _generate_batch_id(source_system: str, started_at: datetime) -> str:
-    """Generate a sortable, collision-free batch identifier."""
-    ts_part = started_at.strftime("%Y%m%dT%H%M%SZ")
-    short_uuid = uuid.uuid4().hex[:8]
-    return f"{source_system.lower()}_{ts_part}_{short_uuid}"
+def ensure_batch_log_table(table_name: str = DEFAULT_BATCH_LOG_TABLE) -> None:
+    """Create a batch log Delta table with the exact DDR-G1 columns if missing."""
+    spark.sql(f"""
+        CREATE TABLE IF NOT EXISTS {table_name} (
+            _batch_id STRING NOT NULL,
+            _source_system STRING NOT NULL,
+            started_at TIMESTAMP NOT NULL,
+            finished_at TIMESTAMP NOT NULL,
+            status STRING NOT NULL,
+            rows_landed BIGINT NOT NULL,
+            source_fingerprint STRING,
+            resumed_from STRING,
+            error_message STRING
+        )
+        USING DELTA
+    """)
 
-
-@dataclass
-class BatchRun:
-    """
-    Opens, tracks, and closes an ingestion batch, writing exactly one log row
-    when the batch finishes (SUCCEEDED, FAILED, or SKIPPED_UNCHANGED).
-    """
-    source_system: str
-    resumed_from: Optional[str] = None
-    log_table: str = DEFAULT_BATCH_LOG_TABLE
-    _batch_id: str = field(init=False)
-    started_at: datetime = field(init=False)
-    rows_landed: int = field(default=0)
-    source_fingerprint: Optional[str] = field(default=None)
-    _closed: bool = field(default=False, init=False, repr=False)
-
-    def __post_init__(self) -> None:
-        ensure_batch_log_table(self.log_table)
-        self.started_at = _utc_now()
-        self._batch_id = _generate_batch_id(self.source_system, self.started_at)
-
-    def _write_log_row(
-        self,
-        status: str,
-        rows_landed: Optional[int] = None,
-        source_fingerprint: Optional[str] = None,
-        error_message: Optional[str] = None,
-    ) -> dict:
-        if self._closed:
-            raise RuntimeError(f"Batch {self._batch_id} has already been closed.")
-        if status not in VALID_BATCH_STATUSES:
-            raise ValueError(
-                f"Invalid batch status {status!r}. Must be one of {sorted(VALID_BATCH_STATUSES)}."
-            )
-
-        final_rows = self.rows_landed if rows_landed is None else int(rows_landed)
-        final_fp = self.source_fingerprint if source_fingerprint is None else source_fingerprint
-        finished_at = _utc_now()
-
-        record = Row(
-            _batch_id=self._batch_id,
-            _source_system=self.source_system,
-            started_at=self.started_at,
-            finished_at=finished_at,
-            status=status,
-            rows_landed=final_rows,
-            source_fingerprint=final_fp,
-            resumed_from=self.resumed_from,
-            error_message=error_message,
+    actual_cols = [f.name for f in spark.table(table_name).schema.fields]
+    expected_cols = [f.name for f in OPS_BATCH_LOG_SCHEMA.fields]
+    if actual_cols != expected_cols:
+        raise RuntimeError(
+            f"{table_name} schema mismatch. Expected {expected_cols}, got {actual_cols}"
         )
 
-        df_log = spark.createDataFrame([record], schema=OPS_BATCH_LOG_SCHEMA)
-        df_log.write.format("delta").mode("append").saveAsTable(self.log_table)
-        self._closed = True
 
-        print(
-            f"[{self.log_table}] [{self.source_system}] batch={self._batch_id} "
-            f"status={status} rows_landed={final_rows} fingerprint={final_fp}"
-        )
-        return record.asDict()
-
-    def succeed(
-        self,
-        rows_landed: int,
-        source_fingerprint: Optional[str] = None,
-    ) -> dict:
-        return self._write_log_row(
-            status="SUCCEEDED",
-            rows_landed=rows_landed,
-            source_fingerprint=source_fingerprint,
-            error_message=None,
-        )
-
-    def skip_unchanged(self, source_fingerprint: Optional[str] = None) -> dict:
-        return self._write_log_row(
-            status="SKIPPED_UNCHANGED",
-            rows_landed=0,
-            source_fingerprint=source_fingerprint,
-            error_message=None,
-        )
-
-    def fail(
-        self,
-        error: Exception | str,
-        rows_landed: int = 0,
-        source_fingerprint: Optional[str] = None,
-    ) -> dict:
-        msg = str(error) if not isinstance(error, Exception) else f"{type(error).__name__}: {error}"
-        return self._write_log_row(
-            status="FAILED",
-            rows_landed=rows_landed,
-            source_fingerprint=source_fingerprint,
-            error_message=msg[:4000],
-        )
-
-    def __enter__(self) -> "BatchRun":
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
-        if exc_type is not None and not self._closed:
-            self.fail(exc_val, rows_landed=0)
-        return False
+# Ensure production ops_batch_log exists immediately upon %run
+ensure_batch_log_table(DEFAULT_BATCH_LOG_TABLE)
 
 # METADATA ********************
 
@@ -239,72 +190,136 @@ def is_unchanged_since_last_success(
 
 # CELL ********************
 
-# Cell 1 - create Schema and Ops Batch Table
+# BatchRun Context Manager
 
-from __future__ import annotations
-
-import gzip
-import hashlib
-import json
-import urllib.request
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Optional
-
 from pyspark.sql import Row
-from pyspark.sql.types import LongType, StringType, StructField, StructType, TimestampType
 
-DEFAULT_BATCH_LOG_TABLE = "ops_batch_log"
+def _utc_now() -> datetime:
+    """Return naive UTC datetime compatible with Spark TimestampType."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
-VALID_BATCH_STATUSES = frozenset({
-    "SUCCEEDED",
-    "FAILED",
-    "SKIPPED_UNCHANGED",
-})
-
-# Exact DDR-G1 column order and types
-OPS_BATCH_LOG_SCHEMA = StructType([
-    StructField("_batch_id", StringType(), nullable=False),
-    StructField("_source_system", StringType(), nullable=False),
-    StructField("started_at", TimestampType(), nullable=False),
-    StructField("finished_at", TimestampType(), nullable=False),
-    StructField("status", StringType(), nullable=False),
-    StructField("rows_landed", LongType(), nullable=False),
-    StructField("source_fingerprint", StringType(), nullable=True),
-    StructField("resumed_from", StringType(), nullable=True),
-    StructField("error_message", StringType(), nullable=True),
-])
+def _utc_now() -> datetime:
+    """Return naive UTC datetime compatible with Spark TimestampType."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-def ensure_batch_log_table(table_name: str = DEFAULT_BATCH_LOG_TABLE) -> None:
-    """Create a batch log Delta table with the exact DDR-G1 columns if missing."""
-    spark.sql(f"""
-        CREATE TABLE IF NOT EXISTS {table_name} (
-            _batch_id STRING NOT NULL,
-            _source_system STRING NOT NULL,
-            started_at TIMESTAMP NOT NULL,
-            finished_at TIMESTAMP NOT NULL,
-            status STRING NOT NULL,
-            rows_landed BIGINT NOT NULL,
-            source_fingerprint STRING,
-            resumed_from STRING,
-            error_message STRING
+def _generate_batch_id(source_system: str, started_at: datetime) -> str:
+    """Generate a sortable, collision-free batch identifier."""
+    ts_part = started_at.strftime("%Y%m%dT%H%M%SZ")
+    short_uuid = uuid.uuid4().hex[:8]
+    return f"{source_system.lower()}_{ts_part}_{short_uuid}"
+
+
+@dataclass
+class BatchRun:
+    """
+    Opens, tracks, and closes an ingestion batch, writing exactly one log row
+    when the batch finishes (SUCCEEDED, FAILED, or SKIPPED_UNCHANGED).
+    """
+    source_system: str
+    resumed_from: Optional[str] = None
+    log_table: str = DEFAULT_BATCH_LOG_TABLE
+    _batch_id: str = field(init=False)
+    started_at: datetime = field(init=False)
+    rows_landed: int = field(default=0)
+    source_fingerprint: Optional[str] = field(default=None)
+    _closed: bool = field(default=False, init=False, repr=False)
+
+    # Add @property so batch._batch_id & batch.batch_id can be used interchangeably
+    @property
+    def batch_id(self) -> str:
+        return self._batch_id
+
+    def __post_init__(self) -> None:
+        ensure_batch_log_table(self.log_table)
+        self.started_at = _utc_now()
+        self._batch_id = _generate_batch_id(self.source_system, self.started_at)
+
+    def _write_log_row(
+        self,
+        status: str,
+        rows_landed: Optional[int] = None,
+        source_fingerprint: Optional[str] = None,
+        error_message: Optional[str] = None,
+    ) -> dict:
+        if self._closed:
+            raise RuntimeError(f"Batch {self._batch_id} has already been closed.")
+        if status not in VALID_BATCH_STATUSES:
+            raise ValueError(
+                f"Invalid batch status {status!r}. Must be one of {sorted(VALID_BATCH_STATUSES)}."
+            )
+
+        final_rows = self.rows_landed if rows_landed is None else int(rows_landed)
+        final_fp = self.source_fingerprint if source_fingerprint is None else source_fingerprint
+        finished_at = _utc_now()
+
+        record = Row(
+            _batch_id=self._batch_id,
+            _source_system=self.source_system,
+            started_at=self.started_at,
+            finished_at=finished_at,
+            status=status,
+            rows_landed=final_rows,
+            source_fingerprint=final_fp,
+            resumed_from=self.resumed_from,
+            error_message=error_message,
         )
-        USING DELTA
-    """)
 
-    actual_cols = [f.name for f in spark.table(table_name).schema.fields]
-    expected_cols = [f.name for f in OPS_BATCH_LOG_SCHEMA.fields]
-    if actual_cols != expected_cols:
-        raise RuntimeError(
-            f"{table_name} schema mismatch. Expected {expected_cols}, got {actual_cols}"
+        df_log = spark.createDataFrame([record], schema=OPS_BATCH_LOG_SCHEMA)
+        df_log.write.format("delta").mode("append").saveAsTable(self.log_table)
+        self._closed = True
+
+        print(
+            f"[{self.log_table}] [{self.source_system}] batch={self._batch_id} "
+            f"status={status} rows_landed={final_rows} fingerprint={final_fp}"
+        )
+        return record.asDict()
+
+    def succeed(
+        self,
+        rows_landed: int,
+        source_fingerprint: Optional[str] = None,
+    ) -> dict:
+        return self._write_log_row(
+            status="SUCCEEDED",
+            rows_landed=rows_landed,
+            source_fingerprint=source_fingerprint,
+            error_message=None,
         )
 
+    def skip_unchanged(self, source_fingerprint: Optional[str] = None) -> dict:
+        return self._write_log_row(
+            status="SKIPPED_UNCHANGED",
+            rows_landed=0,
+            source_fingerprint=source_fingerprint,
+            error_message=None,
+        )
 
-# Ensure production ops_batch_log exists immediately upon %run
-ensure_batch_log_table(DEFAULT_BATCH_LOG_TABLE)
+    def fail(
+        self,
+        error: Exception | str,
+        rows_landed: int = 0,
+        source_fingerprint: Optional[str] = None,
+    ) -> dict:
+        msg = str(error) if not isinstance(error, Exception) else f"{type(error).__name__}: {error}"
+        return self._write_log_row(
+            status="FAILED",
+            rows_landed=rows_landed,
+            source_fingerprint=source_fingerprint,
+            error_message=msg[:4000],
+        )
+
+    def __enter__(self) -> "BatchRun":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        if exc_type is not None and not self._closed:
+            self.fail(exc_val, rows_landed=0)
+        return False
 
 # METADATA ********************
 
