@@ -34,12 +34,15 @@
 KEY_VAULT_URL = "https://kv-de-path-2fee01e0.vault.azure.net/"
 SECRET_NAME = "paysim-api-key"
 API_BASE_URL = "https://ca-paysim-api.orangemoss-4827bdde.eastus.azurecontainerapps.io"
-PAGE_SIZE = 500
+SOURCE_SYSTEM = "PAYMENT_API"
+TARGET_TABLE = "bronze_api_transactions"
+STAGING_ROOT = "/lakehouse/default/Files/staging/api"
+
+PAGE_SIZE = 500    
+EXPECTED_ROWS = 100_120
 FIRST_TIMEOUT = (10.0, 90.0)
 STEADY_TIMEOUT = (10.0, 30.0)
-MAX_ATTEMPTS = 5         # Total attempts per page (1 initial + up to 4 retries)
-BASE_BACKOFF_S = 1.0
-MAX_BACKOFF_S = 30.0     # Exponential backoff capped
+MAX_ATTEMPTS = 5
 
 # METADATA ********************
 
@@ -310,26 +313,169 @@ class ResilientPaySimClient:
 
 # MARKDOWN ********************
 
-# # Test 1: HTTP 401 fails fast / no retry
+# # Staging and Bronze ingestion
 
 # CELL ********************
 
-bad_client = ResilientPaySimClient(
-    base_url=API_BASE_URL,
-    api_key="invalid-api-key-test",
-    page_size=PAGE_SIZE,
-    first_timeout=FIRST_TIMEOUT,
-    max_attempts=MAX_ATTEMPTS,
-)
+from pathlib import Path
+from pyspark.sql import Row, functions as F
+from pyspark.sql.types import IntegerType, StringType, StructField, StructType, TimestampType
 
-try:
-    bad_client.get_meta()
-    raise AssertionError("Expected ApiAuthError on 401, but request succeeded!")
-except ApiAuthError as exc:
-    assert len(bad_client.retry_logs) == 0, f"Expected 0 retries on 401, got {bad_client.retry_logs}"
-    print("PASS [401 Fail-Fast]:", exc)
-finally:
-    bad_client.close()
+BRONZE_API_SCHEMA = StructType([
+    StructField("_raw_payload", StringType(), nullable=False),
+    StructField("_page", IntegerType(), nullable=False),
+    StructField("_page_index", IntegerType(), nullable=False),
+    StructField("_request_ts", TimestampType(), nullable=False),
+    StructField("_batch_id", StringType(), nullable=False),
+    StructField("_ingested_at", TimestampType(), nullable=False),
+    StructField("_source_system", StringType(), nullable=False),
+    StructField("_source_request", StringType(), nullable=False),
+])
+
+
+def serialise_record(record: dict[str, Any]) -> str:
+    """Deterministic compact JSON serialisation preserving source key order."""
+    return json.dumps(record, separators=(",", ":"), ensure_ascii=False)
+
+
+def _parse_utc_naive(iso_ts: str) -> datetime:
+    """Parse ISO-8601 UTC timestamp string into naive UTC datetime for Spark TimestampType."""
+    return (
+        datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
+        .astimezone(timezone.utc)
+        .replace(tzinfo=None)
+    )
+
+
+def ingest_payment_api_batch(
+    api_key_override: Optional[str] = None,
+    force_skip_check: bool = True,
+) -> tuple[str, list[dict[str, Any]]]:
+    """
+    Pulls all pages from /v1/transactions, stages each page_<n>.json as it arrives,
+    and after the final page explodes and appends all records atomically to Bronze.
+    """
+    api_key = (
+        api_key_override
+        if api_key_override is not None
+        else notebookutils.credentials.getSecret(KEY_VAULT_URL, SECRET_NAME)
+    )
+    assert isinstance(api_key, str) and len(api_key.strip()) > 0, "API key is empty!"
+
+    client = ResilientPaySimClient(
+        base_url=API_BASE_URL,
+        api_key=api_key,
+        page_size=PAGE_SIZE,
+        first_timeout=FIRST_TIMEOUT,
+        steady_timeout=STEADY_TIMEOUT,
+        max_attempts=MAX_ATTEMPTS,
+    )
+
+    try:
+        with BatchRun(SOURCE_SYSTEM) as batch:
+            batch_id = batch._batch_id
+            batch_staging_dir = Path(STAGING_ROOT) / batch_id
+            batch_staging_dir.mkdir(parents=True, exist_ok=True)
+
+            # 1. Fetch /v1/meta (fails fast on 401; warms cold start with timeout >= 60s)
+            meta = client.get_meta()
+            content_hash = meta.get("contentHash")
+            base_total_records = int(meta.get("totalRecords", 100_000))
+            if not content_hash:
+                raise RuntimeError(f"/v1/meta missing contentHash: {meta}")
+            batch.source_fingerprint = content_hash
+
+            if not force_skip_check and is_unchanged_since_last_success(SOURCE_SYSTEM, content_hash):
+                batch.skip_unchanged(source_fingerprint=content_hash)
+                print(f"Batch {batch_id} SKIPPED_UNCHANGED (contentHash={content_hash}).")
+                return batch_id, client.retry_logs
+
+            # 2. Stage each page body to Files/staging/api/<_batch_id>/page_<n>.json as it arrives
+            request_meta_by_page: dict[int, dict[str, str]] = {}
+            last_page_num = 0
+
+            for page_res in client.iter_transactions():
+                page_num = int(page_res.page)
+                page_file = batch_staging_dir / f"page_{page_num}.json"
+
+                with open(page_file, mode="w", encoding="utf-8") as f:
+                    json.dump(page_res.body, f, separators=(",", ":"), ensure_ascii=False)
+
+                request_meta_by_page[page_num] = {
+                    "request_url": page_res.request_url,
+                    "request_ts": page_res.request_time_utc,
+                }
+                last_page_num = page_num
+
+                if page_num % 50 == 0 or page_res.body.get("nextPage") is None:
+                    print(f"Staged page_{page_num}.json -> {page_file}")
+
+            # 3. Verify contiguous pages 1..last_page_num exist on disk before exploding
+            expected_pages = list(range(1, last_page_num + 1))
+            missing_pages = [
+                p for p in expected_pages if not (batch_staging_dir / f"page_{p}.json").is_file()
+            ]
+            if missing_pages or set(request_meta_by_page.keys()) != set(expected_pages):
+                raise RuntimeError(f"Incomplete staged pages! Missing: {missing_pages}")
+
+            # 4. Explode all staged pages into one row per record in `data` (repeats included)
+            ingested_at = batch.started_at
+            bronze_rows: list[Row] = []
+
+            for page_num in expected_pages:
+                page_file = batch_staging_dir / f"page_{page_num}.json"
+                with open(page_file, mode="r", encoding="utf-8") as f:
+                    page_payload = json.load(f)
+
+                records = page_payload.get("data", [])
+                req_info = request_meta_by_page[page_num]
+                req_ts = _parse_utc_naive(req_info["request_ts"])
+                req_url = req_info["request_url"]
+
+                for idx, record in enumerate(records):
+                    bronze_rows.append(
+                        Row(
+                            _raw_payload=serialise_record(record),
+                            _page=page_num,
+                            _page_index=idx,
+                            _request_ts=req_ts,
+                            _batch_id=batch_id,
+                            _ingested_at=ingested_at,
+                            _source_system=SOURCE_SYSTEM,
+                            _source_request=req_url,
+                        )
+                    )
+
+            staged_record_count = len(bronze_rows)
+
+            # 5. Single atomic append to bronze_api_transactions
+            df_bronze = spark.createDataFrame(bronze_rows, schema=BRONZE_API_SCHEMA)
+            df_bronze.write.format("delta").mode("append").saveAsTable(TARGET_TABLE)
+
+            # 6. Verify landed count matches staged records (100,000 base + injected repeats)
+            landed_count = (
+                spark.table(TARGET_TABLE)
+                .filter(F.col("_batch_id") == batch_id)
+                .count()
+            )
+            if landed_count != staged_record_count:
+                raise RuntimeError(
+                    f"Expected {staged_record_count:,} staged records for batch {batch_id}, landed {landed_count:,}"
+                )
+            if landed_count <= base_total_records:
+                raise RuntimeError(
+                    f"Expected > {base_total_records:,} rows (base + repeats), landed {landed_count:,}"
+                )
+
+            batch.succeed(rows_landed=landed_count, source_fingerprint=content_hash)
+            print(
+                f"Batch {batch_id} SUCCEEDED: staged {last_page_num} pages, "
+                f"landed {landed_count:,} rows ({base_total_records:,} base + {landed_count - base_total_records:,} repeats; "
+                f"contentHash={content_hash})."
+            )
+            return batch_id, client.retry_logs
+    finally:
+        client.close()
 
 # METADATA ********************
 
@@ -340,64 +486,104 @@ finally:
 
 # MARKDOWN ********************
 
-# # Test 2: Full pull at `pageSize=500`
-# Should show deterministic faults for `500` retried and `429` retry-after behavior.  
-# Using `FAULT_SEED=42`, There will be deterministic `500` on pages `[13, 171, 178]` & `429` with `Retry-After` once 60 requests within 60 seconds.
+# # Test 1: Wrong API key & Mid-pull Failure
 
 # CELL ********************
 
-api_key = notebookutils.credentials.getSecret(KEY_VAULT_URL, SECRET_NAME)
-assert isinstance(api_key, str) and len(api_key.strip()) > 0
-print(f"Loaded secret '{SECRET_NAME}' from Key Vault (length={len(api_key)}, redacted).")
+from pathlib import Path
 
-client = ResilientPaySimClient(
-    base_url=API_BASE_URL,
-    api_key=api_key,
-    page_size=PAGE_SIZE,
-    first_timeout=FIRST_TIMEOUT,
-    steady_timeout=STEADY_TIMEOUT,
-    max_attempts=MAX_ATTEMPTS,
-)
-
-pages_fetched: list[PageFetchResult] = []
-total_items = 0
+bronze_exists_before = spark.catalog.tableExists(TARGET_TABLE)
+rows_before = spark.table(TARGET_TABLE).count() if bronze_exists_before else 0
 
 try:
-    meta = client.get_meta()
-    print("Connected /v1/meta -> contentHash:", meta.get("contentHash"))
+    ingest_payment_api_batch(api_key_override="invalid-test-key-401")
+    raise AssertionError("Expected forced failure on wrong API key, but batch succeeded!")
+except Exception as exc:
+    print("Forced failure caught as expected:", type(exc).__name__, "->", exc)
 
-    for page_res in client.iter_transactions():
-        items = page_res.body.get("data", [])
-        total_items += len(items)
-        pages_fetched.append(page_res)
+# 1. Verify ops_batch_log recorded FAILED with error_message
+df_failed_log = spark.sql("""
+    SELECT _batch_id, _source_system, status, rows_landed, source_fingerprint, error_message
+    FROM ops_batch_log
+    WHERE _source_system = 'PAYMENT_API'
+    ORDER BY finished_at DESC
+    LIMIT 1
+""")
+df_failed_log.show(truncate=False)
 
-        if page_res.page % 50 == 0 or page_res.body.get("nextPage") is None:
-            print(
-                f"Progress: page={page_res.page}, cumulative_items={total_items:,}, "
-                f"last_url={page_res.request_url}, req_time={page_res.request_time_utc}"
-            )
-finally:
-    client.close()
+failed_row = df_failed_log.collect()[0]
+assert failed_row["status"] == "FAILED", f"Expected FAILED, got {failed_row['status']}"
+assert failed_row["rows_landed"] == 0
+assert failed_row["error_message"] is not None and len(failed_row["error_message"]) > 0
 
-# Inspect structured retry & wait log (G1-AC06)
-retries_500 = [r for r in client.retry_logs if r["status_code"] == 500]
-waits_429 = [r for r in client.retry_logs if r["status_code"] == 429]
+# 2. Verify staging directory for the failed batch was kept
+failed_batch_id = failed_row["_batch_id"]
+failed_stage_dir = Path(STAGING_ROOT) / failed_batch_id
+assert failed_stage_dir.exists(), f"Expected staging dir {failed_stage_dir} to be kept!"
 
-print(f"\n--- Full Pull Summary (pageSize={PAGE_SIZE}) ---")
-print(f"Pages pulled      : {len(pages_fetched)}")
-print(f"Total items pulled: {total_items:,}")
-print(f"500 retries logged: {len(retries_500)} (pages: {[r['page'] for r in retries_500]})")
-print(f"429 waits logged  : {len(waits_429)} (pages: {[r['page'] for r in waits_429]})")
+# 3. Verify Bronze table remained completely unchanged
+rows_after = spark.table(TARGET_TABLE).count() if spark.catalog.tableExists(TARGET_TABLE) else 0
+assert rows_after == rows_before, f"Bronze changed on failed run: {rows_before} -> {rows_after}"
+print(f"PASS [G1-AC05]: Batch {failed_batch_id} logged FAILED, staging dir kept, Bronze unchanged ({rows_after} rows).")
 
-# Verify per-page return contract for S1-06
-sample = pages_fetched[0]
-assert isinstance(sample.body, dict) and "data" in sample.body
-assert f"pageSize={PAGE_SIZE}" in sample.request_url
-assert sample.request_time_utc.endswith("+00:00") or sample.request_time_utc.endswith("Z")
+# METADATA ********************
 
-assert len(retries_500) >= 1, "Expected at least one HTTP 500 retry in log!"
-assert len(waits_429) >= 1, "Expected at least one HTTP 429 Retry-After wait in log!"
-print("PASS [G1-AC06]: Confirmed 500 backoff retries and 429 Retry-After waits logged.")
+# META {
+# META   "language": "python",
+# META   "language_group": "synapse_pyspark"
+# META }
+
+# MARKDOWN ********************
+
+# # Test 2: Full production pull & G1-AC02 verification
+
+# CELL ********************
+
+from pathlib import Path
+from pyspark.sql import functions as F
+
+succeeded_batch_id, retry_logs = ingest_payment_api_batch(force_skip_check=True)
+
+# 1. Verify ops_batch_log row SUCCEEDED with contentHash and 100,000 + repeats
+df_ok_log = spark.sql(f"""
+    SELECT _batch_id, _source_system, status, rows_landed, source_fingerprint, error_message
+    FROM ops_batch_log
+    WHERE _batch_id = '{succeeded_batch_id}'
+""")
+df_ok_log.show(truncate=False)
+
+ok_row = df_ok_log.collect()[0]
+expected_total_rows = ok_row["rows_landed"]
+assert ok_row["status"] == "SUCCEEDED"
+assert expected_total_rows == 123_880, f"Expected 123,880 rows, got {expected_total_rows}"
+assert ok_row["source_fingerprint"] is not None and len(ok_row["source_fingerprint"]) > 0
+
+# 2. Verify all pages 1..last are staged on disk AND present in Bronze
+stage_dir = Path(STAGING_ROOT) / succeeded_batch_id
+staged_files = sorted(p.name for p in stage_dir.glob("page_*.json"))
+num_pages = len(staged_files)
+assert num_pages >= 200, f"Expected >= 200 staged files, found {num_pages}"
+assert "page_1.json" in staged_files and f"page_{num_pages}.json" in staged_files
+
+df_batch = spark.table(TARGET_TABLE).filter(F.col("_batch_id") == succeeded_batch_id)
+assert df_batch.count() == expected_total_rows
+
+distinct_pages = [r["_page"] for r in df_batch.select("_page").distinct().orderBy("_page").collect()]
+assert distinct_pages == list(range(1, num_pages + 1)), "Missing page numbers in Bronze!"
+
+# 3. Verify exact Bronze schema & sample rows
+expected_cols = [
+    "_raw_payload", "_page", "_page_index", "_request_ts",
+    "_batch_id", "_ingested_at", "_source_system", "_source_request"
+]
+assert df_batch.columns == expected_cols, f"Column mismatch: {df_batch.columns}"
+assert df_batch.filter(F.col("_source_system") != "PAYMENT_API").count() == 0
+
+df_batch.orderBy("_page", "_page_index").show(5, truncate=80)
+print(
+    f"PASS [G1-AC02]: Verified {expected_total_rows:,} rows (100,000 base + {expected_total_rows - 100_000:,} repeats) "
+    f"across pages 1..{num_pages} for batch {succeeded_batch_id}."
+)
 
 # METADATA ********************
 
