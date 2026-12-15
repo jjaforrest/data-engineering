@@ -41,6 +41,18 @@
 
 # CELL ********************
 
+# parameter cell
+force_skip_check = True
+
+# METADATA ********************
+
+# META {
+# META   "language": "python",
+# META   "language_group": "synapse_pyspark"
+# META }
+
+# CELL ********************
+
 # config & all-STRING schema discovery
 
 from pyspark.sql import functions as F
@@ -94,7 +106,7 @@ with BatchRun(SOURCE_SYSTEM) as batch:
             f"SHA-256 mismatch for {LANDING_PATH}: expected {EXPECTED_SHA256}, got {fp}"
         )
 
-    if is_unchanged_since_last_success(SOURCE_SYSTEM, fp):
+    if not force_skip_check and is_unchanged_since_last_success(SOURCE_SYSTEM, fp):
         batch.skip_unchanged(source_fingerprint=fp)
         print(f"Source unchanged (SHA-256={fp}); logged SKIPPED_UNCHANGED.")
     else:

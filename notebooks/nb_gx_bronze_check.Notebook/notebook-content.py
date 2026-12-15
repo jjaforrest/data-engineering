@@ -307,56 +307,7 @@ def run_bronze_rowcount_gx_check(
 
 # MARKDOWN ********************
 
-# # Cell 4: Test a failing GX check logs `passed = False` and fails the run
-# This test satisfies "make a failed check fail the run (test once)", and then deletes the synthetic test row from `ops_dq_results` so only real suite runs remain.
-
-# CELL ********************
-
-core_batch_id = get_latest_succeeded_batch_id("CORE_BANKING")
-actual_core_source_rows = count_csv_data_rows("/lakehouse/default/Files/landing/core_banking/paysim_core.csv")
-
-test_fail_run_id = f"dq_g1_fail_test_{uuid.uuid4().hex[:8]}"
-
-try:
-    # Pass an intentionally wrong source_rows (+100) to force a GX row_diff != 0 failure
-    run_bronze_rowcount_gx_check(
-        table_name="bronze_core_transactions",
-        batch_id=core_batch_id,
-        source_rows=actual_core_source_rows + 100,
-        run_id=test_fail_run_id,
-    )
-    raise AssertionError("Expected run_bronze_rowcount_gx_check to fail on mismatched row count!")
-except RuntimeError as exc:
-    print("Failing GX check failed the run as expected ->", exc)
-
-# Verify the failed row was written to ops_dq_results with gate='G1', severity='Suite', passed=False
-df_fail_check = spark.sql(f"""
-    SELECT *
-    FROM ops_dq_results
-    WHERE run_id = '{test_fail_run_id}'
-""")
-df_fail_check.show(truncate=False)
-
-fail_rec = df_fail_check.collect()[0]
-assert fail_rec["gate"] == "G1"
-assert fail_rec["severity"] == "Suite"
-assert fail_rec["passed"] is False
-assert fail_rec["failed_rows"] == 100
-
-# Clean up the synthetic failure-test row from ops_dq_results
-spark.sql(f"DELETE FROM ops_dq_results WHERE run_id = '{test_fail_run_id}'")
-print("PASS: Verified failed GX check logs passed=False and aborts run; synthetic test row cleaned up.")
-
-# METADATA ********************
-
-# META {
-# META   "language": "python",
-# META   "language_group": "synapse_pyspark"
-# META }
-
-# MARKDOWN ********************
-
-# # Cell 5: Run the G1 GX check across all three Bronze sources
+# # Cell 4: Run the G1 GX check across all three Bronze sources
 # This test executes the GX check for bronze sources, writing one `SUCCEEDED (passed = True)` row per source into `ops_dq_results`.
 
 # CELL ********************

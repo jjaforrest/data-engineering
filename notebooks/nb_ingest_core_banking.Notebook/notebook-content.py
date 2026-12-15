@@ -40,6 +40,18 @@
 # META   "language_group": "synapse_pyspark"
 # META }
 
+# PARAMETERS CELL ********************
+
+# parameter cell
+force_skip_check = True
+
+# METADATA ********************
+
+# META {
+# META   "language": "python",
+# META   "language_group": "synapse_pyspark"
+# META }
+
 # CELL ********************
 
 # configuration & All-STRING Schema discovery
@@ -84,7 +96,7 @@ with BatchRun(SOURCE_SYSTEM) as batch:
     fp = compute_file_fingerprint(LANDING_PATH)
     batch.source_fingerprint = fp
 
-    if is_unchanged_since_last_success(SOURCE_SYSTEM, fp):
+    if not force_skip_check and is_unchanged_since_last_success(SOURCE_SYSTEM, fp):
         batch.skip_unchanged(source_fingerprint=fp)
         print(f"Source unchanged (SHA-256={fp}); logged SKIPPED_UNCHANGED.")
     else:
