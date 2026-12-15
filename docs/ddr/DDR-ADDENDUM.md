@@ -32,11 +32,11 @@
 
 | Parameter | Value / Configuration | Rebuild / CLI Verification Notes |
 | :--- | :--- | :--- |
-| **Key Vault Name & URL** | `kv-depath-2fee01e0` (`https://kv-depath-2fee01e0.vault.azure.net/`) | Globally unique (3–24 alphanumeric/hyphen chars); Azure RBAC enabled (`Key Vault Secrets User`) |
+| **Key Vault Name & URL** | `kv-de-path-2fee01e0` (`https://kv-de-path-2fee01e0.vault.azure.net/`) | Globally unique (3–24 alphanumeric/hyphen chars); Azure RBAC enabled (`Key Vault Secrets User`) |
 | **Key Vault Secret Name** | `paysim-api-key` | Stores the API key read by Fabric via `notebookutils.credentials.getSecret` (`S0-07`) |
 | **Container Image Location** | `ghcr.io/jjaforrest/paysim-api:v1` | Public pull from GitHub Container Registry (no registry credentials required) |
 | **Compute Hosting** | Azure Container App `ca-paysim-api` in environment `cae-paysim-mock` | Ingress enabled on port `8000`, external traffic allowed, `minReplicas=1`, `maxReplicas=1` |
-| **Mock API Base URL** | `https://ca-paysim-api.kindsand-c066c1cc.eastus.azurecontainerapps.io` | Public HTTPS endpoint; `/health` (unauthenticated) and `/v1/meta` (`200` with `X-API-Key`, `401` without; gzip verified in `S0-07`) |
+| **Mock API Base URL** | `API_BASE_URL = "https://ca-paysim-api.orangemoss-4827bdde.eastus.azurecontainerapps.io"` | Public HTTPS endpoint; `/health` (unauthenticated) and `/v1/meta` (`200` with `X-API-Key`, `401` without; gzip verified in `S0-07`) |
 
 ---
 
@@ -68,6 +68,15 @@
   - `notebooks/nb_git_sync_test.Notebook` (`S0-03`)
   - `notebooks/nb_gx_validation_test.Notebook` (`S0-04`)
   - `notebooks/nb_g0_api_smoke_test.Notebook` (`S0-07`)
+- **Full Page Summary:**
+```
+--- Full Pull Summary (pageSize=500) ---
+Pages pulled      : 200
+Total items pulled: 123,880
+500 retries logged: 3 (pages: [13, 171, 178])
+429 waits logged  : 3 (pages: [59, 119, 178])
+PASS [G1-AC06]: Confirmed 500 backoff retries and 429 Retry-After waits logged.
+```
 
 ---
 
