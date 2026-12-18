@@ -32,11 +32,11 @@
 
 | Parameter | Value / Configuration | Rebuild / CLI Verification Notes |
 | :--- | :--- | :--- |
-| **Key Vault Name & URL** | `kv-depath-2fee01e0` (`https://kv-depath-2fee01e0.vault.azure.net/`) | Globally unique (3–24 alphanumeric/hyphen chars); Azure RBAC enabled (`Key Vault Secrets User`) |
+| **Key Vault Name & URL** | `kv-de-path-2fee01e0` (`https://kv-de-path-2fee01e0.vault.azure.net/`) | Globally unique (3–24 alphanumeric/hyphen chars); Azure RBAC enabled (`Key Vault Secrets User`) |
 | **Key Vault Secret Name** | `paysim-api-key` | Stores the API key read by Fabric via `notebookutils.credentials.getSecret` (`S0-07`) |
 | **Container Image Location** | `ghcr.io/jjaforrest/paysim-api:v1` | Public pull from GitHub Container Registry (no registry credentials required) |
 | **Compute Hosting** | Azure Container App `ca-paysim-api` in environment `cae-paysim-mock` | Ingress enabled on port `8000`, external traffic allowed, `minReplicas=1`, `maxReplicas=1` |
-| **Mock API Base URL** | `https://ca-paysim-api.kindsand-c066c1cc.eastus.azurecontainerapps.io` | Public HTTPS endpoint; `/health` (unauthenticated) and `/v1/meta` (`200` with `X-API-Key`, `401` without; gzip verified in `S0-07`) |
+| **Mock API Base URL** | `API_BASE_URL = "https://ca-paysim-api.orangemoss-4827bdde.eastus.azurecontainerapps.io"` | Public HTTPS endpoint; `/health` (unauthenticated) and `/v1/meta` (`200` with `X-API-Key`, `401` without; gzip verified in `S0-07`) |
 
 ---
 
@@ -68,6 +68,15 @@
   - `notebooks/nb_git_sync_test.Notebook` (`S0-03`)
   - `notebooks/nb_gx_validation_test.Notebook` (`S0-04`)
   - `notebooks/nb_g0_api_smoke_test.Notebook` (`S0-07`)
+- **Full Page Summary:**
+```
+--- Full Pull Summary (pageSize=500) ---
+Pages pulled      : 200
+Total items pulled: 123,880
+500 retries logged: 3 (pages: [13, 171, 178])
+429 waits logged  : 3 (pages: [59, 119, 178])
+PASS [G1-AC06]: Confirmed 500 backoff retries and 429 Retry-After waits logged.
+```
 
 ---
 
@@ -121,3 +130,18 @@
 6. **KPI-06 (Flag detection rate):** Recall (`fraud_and_flagged_count` ÷ `fraud_count`) and precision (`fraud_and_flagged_count` ÷ `flagged_count`) measuring how effectively the existing system flag catches actual fraud in core banking.
 7. **KPI-07 (Unified daily volume):** The deduplicated daily transaction count and dollar sum across both core banking and API channels so overlapping transactions are counted only once.
 8. **KPI-08 (Balance exception rate):** The percentage of balance-evaluated unified transactions whose originator balances do not reconcile, reported alongside the count of unevaluated transactions.
+
+## 10. Week 1 Bronze Ingestion Parameters (`Gate G1`)
+- **Bronze Batch Row Counts (`pl_ingest_bronze`):**
+  - `bronze_core_transactions` (`CORE_BANKING`): `6,352,620` rows per batch (SHA-256 `ab488574bed74b4db1443d1d66868e5380f9d11077073af187c57272717cc3b4`)
+  - `bronze_mortgage_applications` (`HMDA`): `81,435` rows per batch (SHA-256 `408b509e6f90c1a82686b780477b52482cfca9410b62afb2dacd74ecb1fa27d4`)
+  - `bronze_api_transactions` (`PAYMENT_API`): `123,880` rows per batch (`100,000` base records + `23,880` deterministic repeats; `contentHash` `6be9da5370fb60f6cc96928f8028fdc4488dbc372c28b7c78a717a1a29293913`)
+- **API Client Pagination & Repeat Count (`S1-05` / `S1-06`):**
+  - **Live Endpoint:** `https://ca-paysim-api.orangemoss-4827bdde.eastus.azurecontainerapps.io/v1/transactions`
+  - **Fixed `pageSize`:** `500` (`200` pages total: `page_1.json` .. `page_200.json`)
+  - **Injected Repeat Count at `pageSize=500`:** `23,880` repeated records (`123,880` total landed rows vs. `100,000` `totalRecords` reported in `/v1/meta`)
+  - **Timeouts & Retries:** First request `(10.0s, 90.0s)` cold-start timeout; steady-state `(10.0s, 30.0s)`; max `5` attempts per page with exponential backoff on HTTP `500`/timeouts/connection errors, `Retry-After` sleep on HTTP `429`, and immediate fail-fast (`0` retries) on HTTP `401`.
+- **`_raw_payload` Serialisation (`S1-06`):**
+  - Each JSON object inside a page's `data` array is serialised deterministically using `json.dumps(record, separators=(",", ":"), ensure_ascii=False)` (compact delimiters, source dictionary key order preserved, UTF-8 characters unescaped).
+- **API Key Secret Store Location (`S1-05` / `G1-AC06`):**
+  - Read dynamically at runtime via `notebookutils.credentials.getSecret("https://kv-de-path-2fee01e0.vault.azure.net/", "paysim-api-key")` and passed in the `X-API-Key` header; never stored in code, notebook outputs, or Git.

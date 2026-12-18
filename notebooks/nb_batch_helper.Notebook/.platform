@@ -1,0 +1,11 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/gitIntegration/platformProperties/2.0.0/schema.json",
+  "metadata": {
+    "type": "Notebook",
+    "displayName": "nb_batch_helper"
+  },
+  "config": {
+    "version": "2.0",
+    "logicalId": "2c5f9719-a836-85f7-42e0-7756cb258251"
+  }
+}

@@ -1,0 +1,136 @@
+{
+  "properties": {
+    "activities": [
+      {
+        "type": "TridentNotebook",
+        "typeProperties": {
+          "notebookId": "ff5495ce-2f42-9162-40ff-70830f0cd449",
+          "workspaceId": "00000000-0000-0000-0000-000000000000",
+          "parameters": {
+            "force_skip_check": {
+              "value": true,
+              "type": "bool"
+            }
+          }
+        },
+        "policy": {
+          "timeout": "0.12:00:00",
+          "retry": 0,
+          "retryIntervalInSeconds": 30,
+          "secureInput": false,
+          "secureOutput": false
+        },
+        "name": "Ingest_Core_Banking",
+        "description": "",
+        "dependsOn": []
+      },
+      {
+        "type": "TridentNotebook",
+        "typeProperties": {
+          "notebookId": "2920d80b-8a0e-9789-4916-ab6572b56234",
+          "workspaceId": "00000000-0000-0000-0000-000000000000"
+        },
+        "policy": {
+          "timeout": "0.12:00:00",
+          "retry": 0,
+          "retryIntervalInSeconds": 30,
+          "secureInput": false,
+          "secureOutput": false
+        },
+        "name": "Ingest_HMDA",
+        "dependsOn": [
+          {
+            "activity": "Ingest_Core_Banking",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ]
+      },
+      {
+        "type": "TridentNotebook",
+        "typeProperties": {
+          "notebookId": "c4a8f222-36b5-8672-4c19-0557d4405a95",
+          "workspaceId": "00000000-0000-0000-0000-000000000000",
+          "parameters": {
+            "KEY_VAULT_URL": {
+              "value": "https://kv-de-path-2fee01e0.vault.azure.net/",
+              "type": "string"
+            },
+            "SECRET_NAME": {
+              "value": "paysim-api-key",
+              "type": "string"
+            },
+            "API_BASE_URL": {
+              "value": "https://ca-paysim-api.orangemoss-4827bdde.eastus.azurecontainerapps.io",
+              "type": "string"
+            },
+            "SOURCE_SYSTEM": {
+              "value": "PAYMENT_API",
+              "type": "string"
+            },
+            "TARGET_TABLE": {
+              "value": "bronze_api_transactions",
+              "type": "string"
+            },
+            "STAGING_ROOT": {
+              "value": "/lakehouse/default/Files/staging/api",
+              "type": "string"
+            },
+            "PAGE_SIZE": {
+              "value": "500",
+              "type": "int"
+            },
+            "EXPECTED_ROWS": {
+              "value": "100120",
+              "type": "int"
+            },
+            "MAX_ATTEMPTS": {
+              "value": "5",
+              "type": "int"
+            }
+          }
+        },
+        "policy": {
+          "timeout": "0.12:00:00",
+          "retry": 0,
+          "retryIntervalInSeconds": 30,
+          "secureInput": false,
+          "secureOutput": false
+        },
+        "name": "Ingest_Payment_API",
+        "dependsOn": [
+          {
+            "activity": "Ingest_HMDA",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ]
+      },
+      {
+        "type": "TridentNotebook",
+        "typeProperties": {
+          "notebookId": "cb8d5c5a-b20b-ae50-493a-88c2d832b3ee",
+          "workspaceId": "00000000-0000-0000-0000-000000000000"
+        },
+        "policy": {
+          "timeout": "0.12:00:00",
+          "retry": 0,
+          "retryIntervalInSeconds": 30,
+          "secureInput": false,
+          "secureOutput": false
+        },
+        "name": "Run_Bronze_GX_Check",
+        "dependsOn": [
+          {
+            "activity": "Ingest_Payment_API",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}
